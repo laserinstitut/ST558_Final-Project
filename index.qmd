@@ -1,7 +1,179 @@
 ---
-title: "index"
-format: html
-editor: visual
+title: "Predicting Melbourne Home Sale Prices"
+format:
+  html:
+    toc: true
+    embed-resources: true
+execute:
+  message: false
 ---
 
-## 
+## Introduction
+
+This analysis uses the Melbourne Housing Market dataset from Project 2. Each row describes a property listing in the Melbourne area. The goal is to predict the recorded sale price (`Price`) in Australian dollars from five property characteristics: number of rooms, distance from the central business district, number of bathrooms, land size, and building area. Because sale price is a numeric outcome, this is a regression problem.
+
+Data source: [Melbourne Housing Market on Kaggle](https://www.kaggle.com/datasets/anthonypino/melbourne-housing-market).
+
+## Data preparation
+
+```{r}
+library(tidymodels)
+
+housing_raw <- readr::read_csv(
+  "data/Melbourne_housing_FULL.csv",
+  show_col_types = FALSE
+)
+
+housing <- housing_raw |>
+  select(Price, Rooms, Distance, Bathroom, Landsize, BuildingArea) |>
+  filter(is.finite(Price), Price > 0)
+
+tibble(
+  rows_in_csv = nrow(housing_raw),
+  rows_used = nrow(housing),
+  rows_excluded = nrow(housing_raw) - nrow(housing)
+)
+
+housing |>
+  summarise(across(everything(), ~ sum(is.na(.x)))) |>
+  knitr::kable(caption = "Missing values in the modeling data")
+```
+
+Rows without a usable sale price are excluded because they cannot be used to train or evaluate supervised regression models. Missing predictor values are kept and imputed using predictor medians. The recipe estimates those medians separately from the analysis portion of each cross-validation fold. For the test-set comparison, it estimates them using the full training set.
+
+## Training and test split
+
+```{r}
+set.seed(558)
+
+housing_split <- initial_split(housing, prop = 0.70, strata = Price)
+housing_train <- training(housing_split)
+housing_test <- testing(housing_split)
+
+set.seed(559)
+housing_folds <- vfold_cv(housing_train, v = 5, strata = Price)
+
+tibble(
+  training_rows = nrow(housing_train),
+  test_rows = nrow(housing_test),
+  cv_folds = nrow(housing_folds)
+)
+
+housing_recipe <- recipe(Price ~ ., data = housing_train) |>
+  step_impute_median(all_numeric_predictors())
+
+housing_metrics <- metric_set(rmse, mae)
+```
+
+The 70/30 split is stratified by sale price to help preserve its distribution across the training and test sets. Both model families use the same five training folds.
+
+Root mean squared error (RMSE) is the primary metric. It is measured in Australian dollars and gives greater weight to large prediction errors because errors are squared before averaging. This is appropriate when large price misses matter more than smaller ones. Mean absolute error (MAE) is also reported and gives the average absolute prediction error in dollars.
+
+## Regression tree
+
+A regression tree divides observations into groups using a series of rules on the predictors. At each node, the tree considers candidate splits, such as whether a property has fewer than four rooms. It chooses a split that reduces the within-group sum of squared errors, then repeats the process within the resulting groups. A property receives the mean sale price of the training observations in the terminal node it reaches.
+
+A shallow tree is easy to interpret but can miss differences among properties. A deeper tree can capture nonlinear relationships and interactions, but it can also fit patterns specific to the training sample. I tune `tree_depth`, the maximum depth of the tree, to compare these trade-offs using cross-validation.
+
+```{r}
+tree_spec <- decision_tree(tree_depth = tune()) |>
+  set_engine("rpart") |>
+  set_mode("regression")
+
+tree_workflow <- workflow() |>
+  add_recipe(housing_recipe) |>
+  add_model(tree_spec)
+
+tree_grid <- tibble(tree_depth = c(2L, 4L, 6L, 8L, 12L))
+
+set.seed(560)
+tree_cv <- tune_grid(
+  tree_workflow,
+  resamples = housing_folds,
+  grid = tree_grid,
+  metrics = housing_metrics
+)
+
+show_best(tree_cv, metric = "rmse", n = nrow(tree_grid)) |>
+  knitr::kable(caption = "Regression tree cross-validation results")
+
+best_tree <- select_best(tree_cv, metric = "rmse")
+final_tree <- finalize_workflow(tree_workflow, best_tree)
+```
+
+## Random forest
+
+A random forest combines many regression trees. Each tree is grown on a bootstrap sample of the training data. At each split, the tree considers a random subset of predictors. The forest averages the predictions from all its trees to produce the predicted sale price.
+
+A single tree can change substantially when the training data change. Bootstrapping and randomly selecting predictors help the trees make different errors, so averaging their predictions can reduce variance. The trade-off is that the forest is harder to interpret than a single tree. I fix the forest at 500 trees and tune `mtry`, the number of predictors considered at each split. The grid ranges from one predictor to all five.
+
+```{r}
+forest_spec <- rand_forest(mtry = tune(), trees = 500) |>
+  set_engine("ranger") |>
+  set_mode("regression")
+
+forest_workflow <- workflow() |>
+  add_recipe(housing_recipe) |>
+  add_model(forest_spec)
+
+forest_grid <- tibble(mtry = 1:5)
+
+set.seed(561)
+forest_cv <- tune_grid(
+  forest_workflow,
+  resamples = housing_folds,
+  grid = forest_grid,
+  metrics = housing_metrics
+)
+
+show_best(forest_cv, metric = "rmse", n = nrow(forest_grid)) |>
+  knitr::kable(caption = "Random forest cross-validation results")
+
+best_forest <- select_best(forest_cv, metric = "rmse")
+final_forest <- finalize_workflow(forest_workflow, best_forest)
+```
+
+## Final model selection
+
+The configuration with the lowest mean cross-validation RMSE from each family is refitted on the full training set using `last_fit()`. Both fitted models are evaluated on the same test set. The model with the lower test RMSE is selected for the API. If RMSE is tied, the model with the lower MAE wins.
+
+```{r}
+set.seed(562)
+tree_test <- last_fit(final_tree, split = housing_split, metrics = housing_metrics)
+
+set.seed(563)
+forest_test <- last_fit(
+  final_forest,
+  split = housing_split,
+  metrics = housing_metrics
+)
+
+test_comparison <- bind_rows(
+  collect_metrics(tree_test) |> mutate(model = "Regression tree"),
+  collect_metrics(forest_test) |> mutate(model = "Random forest")
+) |>
+  select(model, .metric, .estimate) |>
+  pivot_wider(names_from = .metric, values_from = .estimate) |>
+  arrange(rmse, mae)
+
+test_comparison |>
+  knitr::kable(digits = 2, caption = "Test-set prediction errors in AUD")
+
+winner <- test_comparison$model[[1]]
+winner_workflow <- switch(
+  winner,
+  "Regression tree" = final_tree,
+  "Random forest" = final_forest
+)
+```
+
+The **`r winner`** was selected with a test RMSE of **`r scales::dollar(test_comparison$rmse[[1]])` AUD** and a test MAE of **`r scales::dollar(test_comparison$mae[[1]])` AUD**. These errors come from the training-set fits evaluated on the held-out test set. The test set also informed the choice between the two model families, so a fresh dataset would be needed for an independent evaluation of that choice.
+
+## Refit for the API
+
+The winning workflow is refitted on all usable rows. This fit includes both the preprocessing recipe and the prediction model.
+
+```{r}
+set.seed(564)
+final_model <- fit(winner_workflow, data = housing)
+```
