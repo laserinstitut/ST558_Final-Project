@@ -10,7 +10,11 @@ execute:
 
 ## Introduction
 
-This analysis uses the Melbourne Housing Market dataset from Project 2. Each row describes a property listing in the Melbourne area. The goal is to predict the recorded sale price (`Price`) in Australian dollars from five property characteristics: number of rooms, distance from the central business district, number of bathrooms, land size, and building area. Because sale price is a numeric outcome, this is a regression problem.
+This analysis builds on the Melbourne Housing Market dataset used in Project 2 to examine how accurately property characteristics can predict sale prices. The response variable is the recorded sale price (`Price`) in Australian dollars. Both models use the same five predictors: number of rooms, distance from Melbourne’s central business district, number of bathrooms, land size, and building area.
+
+I compare two algorithms for this regression task: a regression tree and a random forest. The regression tree predicts prices using a single set of rules that groups properties with similar characteristics. The random forest averages predictions from many trees fitted to different samples of the training data, with each split considering a random subset of predictors. The comparison examines whether combining trees improves prediction accuracy over a single, easier-to-interpret tree.
+
+I tune each model using five-fold cross-validation on the training set, then compare the two tuned models on the same held-out test set using root mean squared error (RMSE). I refit the model with the lower test RMSE on the full modeling dataset for use in the prediction API.
 
 Data source: [Melbourne Housing Market on Kaggle](https://www.kaggle.com/datasets/anthonypino/melbourne-housing-market).
 
@@ -39,7 +43,9 @@ housing |>
   knitr::kable(caption = "Missing values in the modeling data")
 ```
 
-Rows without a usable sale price are excluded because they cannot be used to train or evaluate supervised regression models. Missing predictor values are kept and imputed using predictor medians. The recipe estimates those medians separately from the analysis portion of each cross-validation fold. For the test-set comparison, it estimates them using the full training set.
+The original dataset contained 34,857 property records. I removed 7,610 records (21.8%) because they didn’t have a usable sale price. That left 27,247 records for modeling. Every remaining record had a value for the number of rooms, and only one was missing the distance from the central business district. Missing values were more common for the number of bathrooms (23.7%), land size (34.0%), and building area (60.9%).
+
+I kept records with missing predictor values and filled in those values using the median for each predictor. This let me train and compare both models on the same records. During cross-validation, I calculated the medians from the part of each fold used to fit the model. For the final comparison, I calculated them from the full training set and used those values to fill in missing predictors in the test set. Since building area was missing for more than half the records, it’s harder to tell how much knowing the actual building area helps predict sale price.
 
 ## Training and test split
 
@@ -65,15 +71,15 @@ housing_recipe <- recipe(Price ~ ., data = housing_train) |>
 housing_metrics <- metric_set(rmse, mae)
 ```
 
-The 70/30 split is stratified by sale price to help preserve its distribution across the training and test sets. Both model families use the same five training folds.
+I used 70% of the data for training and kept the other 30% for testing. I stratified the split by sale price so that both sets would have a similar mix of lower- and higher-priced properties. I used the same five cross-validation folds for the regression tree and the random forest so that both models were tuned on the same splits.
 
-Root mean squared error (RMSE) is the primary metric. It is measured in Australian dollars and gives greater weight to large prediction errors because errors are squared before averaging. This is appropriate when large price misses matter more than smaller ones. Mean absolute error (MAE) is also reported and gives the average absolute prediction error in dollars.
+I chose root mean squared error (RMSE) as my main metric because I wanted large errors in predicted prices to count more heavily. RMSE is also easy to interpret because it’s measured in Australian dollars, just like the sale price. I also reported mean absolute error (MAE) to show how far off the predictions were on average, regardless of whether they were too high or too low.
 
 ## Regression tree
 
-A regression tree divides observations into groups using a series of rules on the predictors. At each node, the tree considers candidate splits, such as whether a property has fewer than four rooms. It chooses a split that reduces the within-group sum of squared errors, then repeats the process within the resulting groups. A property receives the mean sale price of the training observations in the terminal node it reaches.
+A regression tree predicts sale prices by splitting properties into smaller groups based on their features. For example, it might split properties into those with fewer than four rooms and those with four or more. At each step, the tree picks the split that makes sale prices within the resulting groups as similar as possible, based on squared errors. When a new property reaches a final group, the tree predicts the average sale price of the training properties in that group.
 
-A shallow tree is easy to interpret but can miss differences among properties. A deeper tree can capture nonlinear relationships and interactions, but it can also fit patterns specific to the training sample. I tune `tree_depth`, the maximum depth of the tree, to compare these trade-offs using cross-validation.
+A shallow tree uses fewer splits, so its predictions are easier to explain, but it may group together properties with very different prices. A deeper tree can capture more detailed patterns, such as how the effect of room count might vary with distance from the city center. It can also overfit patterns that are specific to the training data. I used five-fold cross-validation to compare different values of `tree_depth`, which sets the maximum depth of the tree, and chose the value with the lowest average validation RMSE.
 
 ```{r}
 tree_spec <- decision_tree(tree_depth = tune()) |>
@@ -101,11 +107,17 @@ best_tree <- select_best(tree_cv, metric = "rmse")
 final_tree <- finalize_workflow(tree_workflow, best_tree)
 ```
 
+The regression tree with a maximum depth of 2 had the highest cross-validation RMSE at about AUD 535,187. Increasing the maximum depth to 4 lowered the RMSE by about AUD 38,938. The results were the same to the reported precision for depths 4, 6, 8, and 12, with an RMSE of about AUD 496,249.
+
+I chose a maximum depth of 4 because it was the smallest setting that achieved the lowest reported RMSE. One possible explanation for the tie is that the tree’s default complexity parameter stopped it from adding splits even when a greater depth was allowed.
+
 ## Random forest
 
-A random forest combines many regression trees. Each tree is grown on a bootstrap sample of the training data. At each split, the tree considers a random subset of predictors. The forest averages the predictions from all its trees to produce the predicted sale price.
+A random forest predicts sale prices by averaging the predictions from many regression trees. Each tree is trained on a bootstrap sample, which is created by drawing records from the training data with replacement. At each split, the tree considers a randomly chosen subset of the predictors. This means one tree might split properties based on the number of rooms, while another might use distance from the city center.
 
-A single tree can change substantially when the training data change. Bootstrapping and randomly selecting predictors help the trees make different errors, so averaging their predictions can reduce variance. The trade-off is that the forest is harder to interpret than a single tree. I fix the forest at 500 trees and tune `mtry`, the number of predictors considered at each split. The grid ranges from one predictor to all five.
+A single tree can change quite a bit if the training data change. Training trees on different samples and varying which predictors they consider helps them make different errors. Averaging their predictions can make the final prediction more stable, although it’s harder to explain than following the rules of a single tree.
+
+I kept the number of trees fixed at 500 and used five-fold cross-validation to tune `mtry`, the number of predictors considered at each split. Since the model uses five predictors, I tested values from 1 to 5 and chose the one with the lowest average validation RMSE.
 
 ```{r}
 forest_spec <- rand_forest(mtry = tune(), trees = 500) |>
@@ -133,9 +145,11 @@ best_forest <- select_best(forest_cv, metric = "rmse")
 final_forest <- finalize_workflow(forest_workflow, best_forest)
 ```
 
+The random forest had the lowest average cross-validation RMSE at `mtry = 3`, with an RMSE of about AUD 404,793. The result for `mtry = 4` was close, with an RMSE of about AUD 405,249. Using only one predictor at each split gave the highest RMSE, about AUD 436,753. I selected `mtry = 3` because it had the lowest average RMSE across the five folds. With this setting, each tree considers three randomly selected predictors at each split.
+
 ## Final model selection
 
-The configuration with the lowest mean cross-validation RMSE from each family is refitted on the full training set using `last_fit()`. Both fitted models are evaluated on the same test set. The model with the lower test RMSE is selected for the API. If RMSE is tied, the model with the lower MAE wins.
+I used the cross-validation results to pick one setting for each model: a maximum depth of 4 for the regression tree and `mtry = 3` for the random forest. I then used `last_fit()` to fit both models on the full training set and evaluate them on the same test set. I used the lower test RMSE to choose which model to refit on the full dataset for the API. If the two models tied on RMSE, I used the lower test MAE as the tiebreaker.
 
 ```{r}
 set.seed(562)
@@ -167,7 +181,9 @@ winner_workflow <- switch(
 )
 ```
 
-The **`r winner`** was selected with a test RMSE of **`r scales::dollar(test_comparison$rmse[[1]])` AUD** and a test MAE of **`r scales::dollar(test_comparison$mae[[1]])` AUD**. These errors come from the training-set fits evaluated on the held-out test set. The test set also informed the choice between the two model families, so a fresh dataset would be needed for an independent evaluation of that choice.
+The random forest performed better than the regression tree on the test set. Its RMSE was AUD 400,692, compared with AUD 504,575 for the regression tree. This is about a 21% reduction in RMSE. The random forest also had a lower MAE. On average, its predictions were off by about AUD 244,587, compared with AUD 332,453 for the regression tree.
+
+I selected the random forest because it had the lower test RMSE. I then refitted it on all 27,247 usable records with 500 trees and `mtry = 3` for use in the prediction API.
 
 ## Refit for the API
 
