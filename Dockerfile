@@ -9,6 +9,7 @@ RUN install2.r --error --skipinstalled plumber tidymodels ranger
 
 WORKDIR /app
 COPY plumber.R melbourne_model.rds ./
+COPY data/Melbourne_housing_FULL.csv data/
 
 EXPOSE 8000
 CMD ["Rscript", "-e", "plumber::pr_run(plumber::pr('plumber.R'), host = '0.0.0.0', port = 8000)"]

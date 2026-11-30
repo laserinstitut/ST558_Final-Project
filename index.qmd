@@ -193,3 +193,8 @@ The winning workflow is refitted on all usable rows. This fit includes both the 
 set.seed(564)
 final_model <- fit(winner_workflow, data = housing)
 ```
+
+```{r}
+saveRDS(final_model, "melbourne_model.rds")
+```
+
